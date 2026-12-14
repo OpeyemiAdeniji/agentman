@@ -69,3 +69,49 @@ func TestCodexRateLimitsWithoutTheDaemon(t *testing.T) {
 		t.Errorf("never connected: err = %v", err)
 	}
 }
+
+// When account/rateLimits/read omits planType, account/read fills it in.
+func TestCodexRateLimitsFallsBackToAccountReadForPlan(t *testing.T) {
+	fake := startFakeCodexDaemon(t)
+	server := newTestCodexAppServer(t, fake.socket)
+	runCodexAppServer(t, server)
+	conn := fake.accept(t)
+	conn.handshake(t)
+	waitConnected(t, server)
+	codex := &CodexSource{appServer: server}
+
+	type answer struct {
+		limits CodexRateLimits
+		err    error
+	}
+	result := make(chan answer, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		limits, err := codex.RateLimits(ctx)
+		result <- answer{limits, err}
+	}()
+	req1 := conn.expect(t, "account/rateLimits/read")
+	conn.reply(t, req1, map[string]any{
+		"rateLimits": map[string]any{
+			"limitId": "codex",
+			"primary": map[string]any{"usedPercent": 12, "windowDurationMins": 43200, "resetsAt": 1799424276},
+		},
+	})
+	req2 := conn.expect(t, "account/read")
+	conn.reply(t, req2, map[string]any{
+		"account": map[string]any{"type": "chatgpt", "planType": "free"},
+	})
+	var got answer
+	select {
+	case got = <-result:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never answered")
+	}
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got.limits.PlanType != "free" || got.limits.APIKey {
+		t.Fatalf("limits = %+v", got.limits)
+	}
+}

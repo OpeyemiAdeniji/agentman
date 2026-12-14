@@ -114,7 +114,7 @@ function AgentSection({ agent, now, compactTop = false }: { agent: AgentLimits; 
       <View style={[styles.head, compactTop && styles.headCompact]}>
         <AgentIcon kind={agent.kind} size={16} />
         <Text style={styles.agentName} numberOfLines={1}>{agentLabel(agent.kind).name}</Text>
-        {agent.plan ? <Text style={styles.plan}>{agent.plan}</Text> : null}
+        {agent.plan ? <Text style={styles.plan} numberOfLines={1}>{agent.plan}</Text> : null}
         <Text style={styles.checked} numberOfLines={1}>{checkedLabel(agent, now)}</Text>
       </View>
       {agent.problem ? <Text style={[styles.note, styles.problem]}>{agent.problem}</Text> : null}

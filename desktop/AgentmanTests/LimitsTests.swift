@@ -34,10 +34,10 @@ final class LimitsTests: XCTestCase {
         let checked = Int64(now.timeIntervalSince1970 * 1000)
         return """
         {"type":"limits","limits":{"agents":[
-         {"kind":"claude","plan":"Max","checkedAt":\(checked - 90_000),"windows":[
+         {"kind":"claude","plan":"Max 5x","checkedAt":\(checked - 90_000),"windows":[
           {"id":"five_hour","kind":"session","label":"Session","used":38,"resetsAt":\(at(2.5)),"minutes":300},
           {"id":"seven_day","kind":"weekly","label":"Weekly","used":56,"resetsAt":\(at(5 * 24 + 16)),"minutes":10080}]},
-         {"kind":"antigravity","checkedAt":\(checked - 20_000),"windows":[
+         {"kind":"antigravity","plan":"Ultra","checkedAt":\(checked - 20_000),"windows":[
           {"id":"gemini-weekly","kind":"weekly","label":"Weekly · Gemini","used":1.5,"resetsAt":\(at(3 * 24 + 21.75)),"minutes":10080},
           {"id":"gemini-5h","kind":"session","label":"Session · Gemini","used":0,"minutes":300},
           {"id":"3p-weekly","kind":"weekly","label":"Weekly · Claude & GPT","used":50.4,"resetsAt":\(at(5 * 24 + 22.5)),"minutes":10080},
@@ -52,8 +52,9 @@ final class LimitsTests: XCTestCase {
     func testReadsAntigravitysQuotas() throws {
         let limits = try limits(Self.sampleWithAntigravity())
         XCTAssertEqual(limits.agents.map(\.kind), ["claude", "antigravity"])
+        XCTAssertEqual(limits.agents[0].plan, "Max 5x")
         let antigravity = limits.agents[1]
-        XCTAssertNil(antigravity.plan)
+        XCTAssertEqual(antigravity.plan, "Ultra")
         XCTAssertEqual(LimitsFormat.ordered(antigravity.windows ?? []).map(\.id),
                        ["gemini-5h", "3p-5h", "gemini-weekly", "3p-weekly", "gemini-argon-wtu-weekly"])
         XCTAssertNil(antigravity.windows?[1].resets, "a session not used yet")

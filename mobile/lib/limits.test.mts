@@ -93,7 +93,7 @@ test("Antigravity's quotas are read and ordered", () => {
     type: "limits",
     limits: {
       agents: [{
-        kind: "antigravity", checkedAt: now,
+        kind: "antigravity", plan: "Ultra", checkedAt: now,
         windows: [
           { id: "gemini-weekly", kind: "weekly", label: "Weekly · Gemini", used: 1.5, resetsAt: now + 93 * hour, minutes: 10080 },
           { id: "gemini-5h", kind: "session", label: "Session · Gemini", used: 0, minutes: 300 },
@@ -108,6 +108,7 @@ test("Antigravity's quotas are read and ordered", () => {
   const agent = event.limits.agents[0];
   const windows = agent.windows ?? [];
   assert.equal(agent.kind, "antigravity");
+  assert.equal(agent.plan, "Ultra");
   assert.deepEqual(orderedWindows(windows).map((w) => w.id),
     ["gemini-5h", "3p-5h", "gemini-weekly", "3p-weekly", "gemini-argon-wtu-weekly"]);
   assert.equal(resetsLabel(windows[1], now), null, "a session not used yet");

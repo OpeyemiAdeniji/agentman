@@ -1,15 +1,18 @@
 package limits
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lenajeremy/agentman/internal/protocol"
@@ -29,8 +32,15 @@ const (
 	// agyTimeout bounds asking agy its version and its quotas, which it
 	// reads over the network.
 	agyTimeout = 20 * time.Second
+	// agyTierTimeout bounds asking `agy acp` for the signed-in account's
+	// plan tier in an isolated temporary --gemini-dir.
+	agyTierTimeout = 10 * time.Second
+	// agyExit is how long `agy acp` is given to leave once stdin closes.
+	agyExit = 2 * time.Second
 	// agyOutputLimit bounds what agy may write.
 	agyOutputLimit = 1 << 20
+	// agyACPLineLimit bounds one JSON-RPC line from `agy acp`.
+	agyACPLineLimit = 4 << 20
 )
 
 // agyFirstVersion is the first agy that answers /usage in print mode.
@@ -42,6 +52,13 @@ var (
 	errAgyTurn   = errors.New("limits: agy started a turn to answer /usage")
 	errAgyLong   = errors.New("limits: agy wrote too much")
 )
+
+// agyTier is the plan tier reported by `agy acp` in session/new's
+// _meta.antigravity.tier (e.g. {"name":"Google AI Ultra","id":"g1-ultra-lite-tier"}).
+type agyTier struct {
+	Name string `json:"name"`
+	ID   string `json:"id"`
+}
 
 // agyUsage is the part of agy's answer read here.
 type agyUsage struct {
@@ -55,6 +72,8 @@ type agyUsage struct {
 			Groups []agyGroup `json:"groups"`
 		} `json:"data"`
 	} `json:"command"`
+	// Tier is populated alongside /usage via an isolated ACP handshake.
+	Tier agyTier `json:"-"`
 }
 
 // agyGroup is models that share a quota: "Gemini Models".
@@ -78,7 +97,31 @@ func (r *Reader) readAntigravity(ctx context.Context) *result {
 	if _, ok := installed("agy"); !ok {
 		return nil
 	}
-	usage, err := r.antigravity(ctx)
+	var (
+		usage agyUsage
+		err   error
+		tier  agyTier
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		usage, err = r.antigravity(ctx)
+	}()
+	if r.antigravityTier != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if t, tErr := r.antigravityTier(ctx); tErr == nil {
+				tier = t
+			}
+		}()
+	}
+	wg.Wait()
+	if usage.Tier.Name == "" && usage.Tier.ID == "" {
+		usage.Tier = tier
+	}
+	plan := antigravityPlanName(usage.Tier)
 	now := r.now()
 	switch {
 	case errors.Is(err, errAgyTooOld):
@@ -88,12 +131,12 @@ func (r *Reader) readAntigravity(ctx context.Context) *result {
 		}}
 	case errors.Is(err, errAgyFailed):
 		return &result{failed: true, AgentLimits: protocol.AgentLimits{
-			Kind: protocol.KindAntigravity, CheckedAt: millis(now),
+			Kind: protocol.KindAntigravity, Plan: plan, CheckedAt: millis(now),
 			Problem: "Antigravity couldn't read its plan's limits just now.",
 		}}
 	case err != nil:
 		return &result{failed: true, AgentLimits: protocol.AgentLimits{
-			Kind: protocol.KindAntigravity, CheckedAt: millis(now),
+			Kind: protocol.KindAntigravity, Plan: plan, CheckedAt: millis(now),
 			Problem: "Antigravity didn't say what is left of its plan just now.",
 		}}
 	}
@@ -103,7 +146,11 @@ func (r *Reader) readAntigravity(ctx context.Context) *result {
 // antigravityLimits turns agy's quotas into windows, each named by its
 // window and its group: "Weekly · Gemini".
 func antigravityLimits(usage agyUsage, now time.Time) protocol.AgentLimits {
-	agent := protocol.AgentLimits{Kind: protocol.KindAntigravity, CheckedAt: millis(now)}
+	agent := protocol.AgentLimits{
+		Kind:      protocol.KindAntigravity,
+		Plan:      antigravityPlanName(usage.Tier),
+		CheckedAt: millis(now),
+	}
 	seen := map[string]bool{}
 	for _, group := range usage.Command.Data.Groups {
 		name := agyGroupName(group.Name)
@@ -176,6 +223,219 @@ func agyGroupName(name string) string {
 		name = strings.TrimSpace(name[:len(name)-len(" models")])
 	}
 	return strings.ReplaceAll(name, " and ", " & ")
+}
+
+// antigravityPlanName shortens Antigravity's tier metadata to a concise plan
+// badge: "Google AI Ultra" -> "Ultra", "Google AI Pro" -> "Pro", "Free" ->
+// "Free", falling back to tier ID when name is absent.
+func antigravityPlanName(tier agyTier) string {
+	name := strings.TrimSpace(tier.Name)
+	if name != "" {
+		lower := strings.ToLower(name)
+		for _, prefix := range []string{
+			"google one ai ",
+			"google ai ",
+			"gemini code assist ",
+			"google cloud ",
+			"antigravity ",
+		} {
+			if strings.HasPrefix(lower, prefix) {
+				name = strings.TrimSpace(name[len(prefix):])
+				lower = strings.ToLower(name)
+				break
+			}
+		}
+		if strings.HasSuffix(lower, " plan") {
+			name = strings.TrimSpace(name[:len(name)-len(" plan")])
+			lower = strings.ToLower(name)
+		}
+		switch lower {
+		case "individual", "free tier":
+			return "Free"
+		}
+		if name != "" {
+			return name
+		}
+	}
+	id := strings.ToLower(strings.TrimSpace(tier.ID))
+	switch {
+	case strings.Contains(id, "ultra"):
+		return "Ultra"
+	case strings.Contains(id, "pro"):
+		return "Pro"
+	case strings.Contains(id, "plus"):
+		return "Plus"
+	case strings.Contains(id, "enterprise"):
+		return "Enterprise"
+	case strings.Contains(id, "standard"):
+		return "Standard"
+	case strings.Contains(id, "free"):
+		return "Free"
+	}
+	return ""
+}
+
+// askAntigravityTier asks `agy acp` in an isolated temporary --gemini-dir for
+// the signed-in account's plan tier (_meta.antigravity.tier), leaving zero
+// files or history rows in ~/.gemini/antigravity-cli.
+func (r *Reader) askAntigravityTier(ctx context.Context) (agyTier, error) {
+	binary, ok := installed("agy")
+	if !ok {
+		return agyTier{}, errors.New("limits: agy is not installed")
+	}
+	return askAntigravityTier(ctx, binary, os.Environ())
+}
+
+func askAntigravityTier(ctx context.Context, binary string, env []string) (agyTier, error) {
+	ctx, cancel := context.WithTimeout(ctx, agyTierTimeout)
+	defer cancel()
+	ws, err := os.MkdirTemp("", "agentman-agy-tier-ws-")
+	if err != nil {
+		return agyTier{}, err
+	}
+	defer os.RemoveAll(ws)
+	gdir, err := os.MkdirTemp("", "agentman-agy-tier-gdir-")
+	if err != nil {
+		return agyTier{}, err
+	}
+	defer os.RemoveAll(gdir)
+
+	cmd := exec.Command(binary, "acp", "--gemini-dir", gdir, "--disable-telemetry")
+	cmd.Dir = ws
+	cmd.Env = env
+	inGroup(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return agyTier{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return agyTier{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return agyTier{}, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		exited := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-time.After(agyExit):
+			killGroup(cmd)
+			<-exited
+		}
+	}()
+
+	type acpReply struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	replies := make(chan acpReply, 8)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer close(replies)
+		lines := bufio.NewScanner(stdout)
+		lines.Buffer(make([]byte, 0, 64<<10), agyACPLineLimit)
+		for lines.Scan() {
+			var msg acpReply
+			if json.Unmarshal(lines.Bytes(), &msg) != nil || msg.ID == 0 {
+				continue
+			}
+			select {
+			case replies <- msg:
+			case <-done:
+				return
+			}
+		}
+	}()
+	call := func(id int, method string, params any) (json.RawMessage, error) {
+		line, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := stdin.Write(append(line, '\n')); err != nil {
+			return nil, err
+		}
+		for {
+			select {
+			case msg, ok := <-replies:
+				if !ok {
+					return nil, io.ErrUnexpectedEOF
+				}
+				if msg.ID != id {
+					continue
+				}
+				if msg.Error != nil {
+					return nil, errors.New(msg.Error.Message)
+				}
+				return msg.Result, nil
+			case <-ctx.Done():
+				killGroup(cmd)
+				return nil, ctx.Err()
+			}
+		}
+	}
+
+	initRaw, err := call(1, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"_meta": map[string]any{
+				"antigravity": map[string]any{"tier": true},
+			},
+		},
+	})
+	if err != nil {
+		return agyTier{}, err
+	}
+	var initResp struct {
+		AgentCapabilities struct {
+			Meta struct {
+				Antigravity struct {
+					Tier bool `json:"tier"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"agentCapabilities"`
+	}
+	if json.Unmarshal(initRaw, &initResp) != nil || !initResp.AgentCapabilities.Meta.Antigravity.Tier {
+		return agyTier{}, nil
+	}
+
+	newRaw, err := call(2, "session/new", map[string]any{
+		"cwd":        ws,
+		"mcpServers": []any{},
+	})
+	if err != nil {
+		return agyTier{}, err
+	}
+	var newResp struct {
+		SessionID string `json:"sessionId"`
+		Meta      struct {
+			Antigravity struct {
+				Tier agyTier `json:"tier"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(newRaw, &newResp); err != nil {
+		return agyTier{}, err
+	}
+	if newResp.SessionID != "" {
+		_, _ = call(3, "session/close", map[string]any{"sessionId": newResp.SessionID})
+	}
+	return newResp.Meta.Antigravity.Tier, nil
 }
 
 // askAntigravity finds agy and asks it.

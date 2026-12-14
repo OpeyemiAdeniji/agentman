@@ -1,12 +1,15 @@
 package limits
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,12 +18,11 @@ import (
 	"github.com/lenajeremy/agentman/internal/protocol"
 )
 
-// Codex reports what is left of the plan two ways. Its shared daemon answers
-// account/rateLimits/read, reading OpenAI with Codex's own sign-in; and each
-// reply's token_count event in a rollout carries the same numbers as they
-// stood then. The daemon is asked first. While it isn't running, the newest
-// rollout says what was left after Codex's last reply, which stays true until
-// the plan is used again, from this Mac or anywhere else.
+// Codex reports what is left of the plan three ways. Its shared daemon
+// answers account/rateLimits/read, reading OpenAI with Codex's own sign-in;
+// when the shared daemon isn't connected, a short-lived `codex app-server`
+// asks OpenAI the same way; and if neither can answer, each reply's
+// token_count event in a rollout carries the numbers as they stood then.
 //
 // Codex's auth.json is never read.
 
@@ -33,15 +35,25 @@ const (
 	// codexTail is how much of the end of a rollout is read: the last
 	// reply's numbers are near it.
 	codexTail = 2 << 20
+	// codexCLITimeout bounds starting a short-lived codex app-server and
+	// asking OpenAI for the account's plan and limits.
+	codexCLITimeout = 10 * time.Second
+	// codexCLIExit is how long codex app-server gets to exit once stdin closes.
+	codexCLIExit = 2 * time.Second
+	// codexLineLimit bounds one JSON-RPC line from codex app-server.
+	codexLineLimit = 4 << 20
 )
 
 // CodexSnapshot is what is left of the plan Codex is signed in with.
 type CodexSnapshot struct {
-	// Plan is "plus", "pro", "team" and so on.
+	// Plan is "free", "go", "plus", "pro", "team", "enterprise" and so on.
 	Plan string
 	// Primary and Secondary are the windows by position: the five hours
 	// and the week, on a paid plan.
 	Primary, Secondary *CodexWindow
+	// APIKey is true when Codex is signed in with an API key instead of a
+	// ChatGPT subscription.
+	APIKey bool
 	// At is when Codex reported it.
 	At time.Time
 }
@@ -55,24 +67,56 @@ type CodexWindow struct {
 	ResetsAt time.Time
 }
 
-// readCodex asks Codex's shared daemon, then its rollouts, when Codex has
-// been used on this Mac.
+// readCodex asks Codex's shared daemon, then a short-lived codex app-server,
+// then its rollouts, when Codex has been used or installed on this Mac.
 func (r *Reader) readCodex(ctx context.Context) *result {
 	now := r.now()
-	if r.codexDaemon != nil {
-		if snapshot, err := r.codexDaemon(ctx); err == nil && (snapshot.Primary != nil || snapshot.Secondary != nil) {
+	var livePlan string
+	var liveAPIKey bool
+	tryLive := func(ask func(context.Context) (CodexSnapshot, error)) (*result, bool) {
+		if ask == nil {
+			return nil, false
+		}
+		snapshot, err := ask(ctx)
+		if err != nil {
+			return nil, false
+		}
+		if snapshot.Plan != "" && livePlan == "" {
+			livePlan = snapshot.Plan
+		}
+		if snapshot.APIKey {
+			liveAPIKey = true
+		}
+		if snapshot.Primary != nil || snapshot.Secondary != nil {
 			if snapshot.At.IsZero() {
 				snapshot.At = now
 			}
-			return &result{AgentLimits: codexLimits(snapshot, false, now)}
+			return &result{AgentLimits: codexLimits(snapshot, false, now)}, true
+		}
+		return nil, false
+	}
+	if res, ok := tryLive(r.codexDaemon); ok {
+		return res
+	}
+	if _, ok := installed("codex"); ok {
+		if res, ok := tryLive(r.codexCLI); ok {
+			return res
 		}
 	}
 	home := filepath.Join(r.home, ".codex")
+	if exists(home) {
+		if snapshot, ok := lastCodexRecord(home, now); ok {
+			if livePlan != "" {
+				snapshot.Plan = livePlan
+			}
+			return &result{AgentLimits: codexLimits(snapshot, true, now)}
+		}
+	}
+	if liveAPIKey || livePlan != "" {
+		return &result{AgentLimits: codexLimits(CodexSnapshot{Plan: livePlan, APIKey: liveAPIKey, At: now}, false, now)}
+	}
 	if !exists(home) {
 		return nil
-	}
-	if snapshot, ok := lastCodexRecord(home, now); ok {
-		return &result{AgentLimits: codexLimits(snapshot, true, now)}
 	}
 	return &result{AgentLimits: protocol.AgentLimits{
 		Kind: protocol.KindCodex, CheckedAt: millis(now),
@@ -86,11 +130,12 @@ func (r *Reader) readCodex(ctx context.Context) *result {
 // say has reset since is back to nothing, its next reset not yet known.
 func codexLimits(snapshot CodexSnapshot, lastTurn bool, now time.Time) protocol.AgentLimits {
 	agent := protocol.AgentLimits{
-		Kind: protocol.KindCodex, Plan: planName(snapshot.Plan),
+		Kind: protocol.KindCodex, Plan: codexPlanName(snapshot.Plan),
 		CheckedAt: millis(snapshot.At), LastTurn: lastTurn,
 	}
 	first := 300
-	if snapshot.Plan == "free" || snapshot.Plan == "go" {
+	planLower := strings.ToLower(strings.TrimSpace(snapshot.Plan))
+	if planLower == "free" || planLower == "go" {
 		first = 43200
 	}
 	for _, position := range []struct {
@@ -120,7 +165,212 @@ func codexLimits(snapshot CodexSnapshot, lastTurn bool, now time.Time) protocol.
 		}
 		agent.Windows = append(agent.Windows, out)
 	}
+	if len(agent.Windows) == 0 {
+		if snapshot.APIKey {
+			agent.Problem = "Codex is signed in with an API key, so there are no plan limits."
+		} else {
+			agent.Problem = "Codex's plan reported no limits."
+		}
+	}
 	return agent
+}
+
+// codexPlanName turns Codex's plan_type ("free", "go", "plus", "pro",
+// "pro_lite", "team", "business", "enterprise", "edu") into a clean badge.
+func codexPlanName(plan string) string {
+	s := strings.TrimSpace(plan)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(strings.NewReplacer("-", "_", " ", "_").Replace(s))
+	for _, prefix := range []string{"chatgpt_", "openai_"} {
+		if strings.HasPrefix(lower, prefix) {
+			lower = strings.TrimPrefix(lower, prefix)
+			break
+		}
+	}
+	switch lower {
+	case "prolite", "pro_lite":
+		return "Pro Lite"
+	case "unknown":
+		return ""
+	}
+	return planName(lower)
+}
+
+// askCodex starts a short-lived `codex app-server --listen stdio://` and asks
+// it for the signed-in ChatGPT plan and live rate limits.
+func (r *Reader) askCodex(ctx context.Context) (CodexSnapshot, error) {
+	binary, ok := installed("codex")
+	if !ok {
+		return CodexSnapshot{}, errors.New("limits: codex is not installed")
+	}
+	return askCodexAppServer(ctx, binary, r.home, os.Environ())
+}
+
+func askCodexAppServer(ctx context.Context, binary, dir string, env []string) (CodexSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, codexCLITimeout)
+	defer cancel()
+	cmd := exec.Command(binary, "app-server", "--listen", "stdio://")
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = env
+	inGroup(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return CodexSnapshot{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return CodexSnapshot{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return CodexSnapshot{}, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		exited := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-time.After(codexCLIExit):
+			killGroup(cmd)
+			<-exited
+		}
+	}()
+
+	type rpcReply struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	replies := make(chan rpcReply, 8)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer close(replies)
+		lines := bufio.NewScanner(stdout)
+		lines.Buffer(make([]byte, 0, 64<<10), codexLineLimit)
+		for lines.Scan() {
+			var msg rpcReply
+			if json.Unmarshal(lines.Bytes(), &msg) != nil || msg.ID == 0 {
+				continue
+			}
+			select {
+			case replies <- msg:
+			case <-done:
+				return
+			}
+		}
+	}()
+	call := func(id int, method string, params any) (json.RawMessage, error) {
+		req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+		if params != nil {
+			req["params"] = params
+		}
+		line, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := stdin.Write(append(line, '\n')); err != nil {
+			return nil, err
+		}
+		for {
+			select {
+			case msg, ok := <-replies:
+				if !ok {
+					return nil, io.ErrUnexpectedEOF
+				}
+				if msg.ID != id {
+					continue
+				}
+				if msg.Error != nil {
+					return nil, errors.New(msg.Error.Message)
+				}
+				return msg.Result, nil
+			case <-ctx.Done():
+				killGroup(cmd)
+				return nil, ctx.Err()
+			}
+		}
+	}
+	if _, err := call(1, "initialize", map[string]any{
+		"clientInfo": map[string]string{"name": "agentman", "version": "1.0"},
+	}); err != nil {
+		return CodexSnapshot{}, err
+	}
+	if _, err := stdin.Write([]byte(`{"jsonrpc":"2.0","method":"initialized"}` + "\n")); err != nil {
+		return CodexSnapshot{}, err
+	}
+
+	type rpcWindow struct {
+		UsedPercent        float64 `json:"usedPercent"`
+		WindowDurationMins int     `json:"windowDurationMins"`
+		ResetsAt           int64   `json:"resetsAt"`
+	}
+	type rpcBucket struct {
+		LimitID   string     `json:"limitId"`
+		PlanType  string     `json:"planType"`
+		Primary   *rpcWindow `json:"primary"`
+		Secondary *rpcWindow `json:"secondary"`
+	}
+	var snapshot CodexSnapshot
+	if raw, err := call(2, "account/rateLimits/read", nil); err == nil {
+		var reply struct {
+			RateLimits rpcBucket            `json:"rateLimits"`
+			ByLimitID  map[string]rpcBucket `json:"rateLimitsByLimitId"`
+		}
+		if json.Unmarshal(raw, &reply) == nil {
+			bucket := reply.RateLimits
+			if codexBucket, ok := reply.ByLimitID["codex"]; ok {
+				bucket = codexBucket
+			} else if bucket.LimitID != "" && bucket.LimitID != "codex" {
+				bucket = rpcBucket{}
+			}
+			toWindow := func(w *rpcWindow) *CodexWindow {
+				if w == nil {
+					return nil
+				}
+				out := &CodexWindow{Used: w.UsedPercent, Minutes: w.WindowDurationMins}
+				if w.ResetsAt > 0 {
+					out.ResetsAt = time.Unix(w.ResetsAt, 0)
+				}
+				return out
+			}
+			snapshot.Plan = bucket.PlanType
+			snapshot.Primary = toWindow(bucket.Primary)
+			snapshot.Secondary = toWindow(bucket.Secondary)
+		}
+	}
+	if snapshot.Plan == "" || (snapshot.Primary == nil && snapshot.Secondary == nil) {
+		if raw, err := call(3, "account/read", map[string]any{"refreshToken": false}); err == nil {
+			var reply struct {
+				Account *struct {
+					Type     string `json:"type"`
+					PlanType string `json:"planType"`
+				} `json:"account"`
+			}
+			if json.Unmarshal(raw, &reply) == nil && reply.Account != nil {
+				if snapshot.Plan == "" {
+					snapshot.Plan = reply.Account.PlanType
+				}
+				if reply.Account.Type == "apiKey" {
+					snapshot.APIKey = true
+				}
+			}
+		}
+	}
+	if snapshot.Plan == "" && snapshot.Primary == nil && snapshot.Secondary == nil && !snapshot.APIKey {
+		return CodexSnapshot{}, errors.New("limits: codex app-server reported no account or limits")
+	}
+	return snapshot, nil
 }
 
 // codexRecord is the part of a rollout line read for limits.

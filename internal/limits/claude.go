@@ -2,6 +2,7 @@ package limits
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +30,21 @@ const (
 	// claudeTimeout bounds starting Claude Code and asking it, which reads
 	// the account over the network.
 	claudeTimeout = 30 * time.Second
+	// claudeAuthTimeout bounds `claude auth status --json`, which reads
+	// Claude Code's local sign-in state without hitting Anthropic's usage API.
+	claudeAuthTimeout = 5 * time.Second
 	// claudeExit is how long Claude Code is given to leave once answered.
 	claudeExit = 3 * time.Second
 	// claudeLineLimit bounds one line Claude Code writes. Its answer to
 	// initialize lists every command, agent and model it knows.
 	claudeLineLimit = 32 << 20
+	// claudeDebugLimit bounds how much of a temporary debug log is scanned
+	// when get_usage returns null rate_limits.
+	claudeDebugLimit = 512 << 10
+	// claudeDefault429Cooldown is used when Claude Code logs a 429 without a
+	// Retry-After duration; claudeMax429Cooldown bounds the stored backoff.
+	claudeDefault429Cooldown = 5 * time.Minute
+	claudeMax429Cooldown     = 2 * time.Hour
 )
 
 // claudeArgs start Claude Code speaking its SDK's protocol on stdin and
@@ -70,7 +82,34 @@ func claudeEnv(env []string) []string {
 	)
 }
 
-// claudeUsage is the part of get_usage's answer read here.
+// claudeAuthStatus is the non-secret part of `claude auth status --json`.
+// It reports the exact plan tier (e.g. "max_5x", "max_20x", "pro", "free")
+// without hitting Anthropic's rate-limited /api/oauth/usage endpoint.
+type claudeAuthStatus struct {
+	LoggedIn         bool   `json:"loggedIn"`
+	AuthMethod       string `json:"authMethod"`
+	APIProvider      string `json:"apiProvider"`
+	LoginExpiresAt   string `json:"loginExpiresAt"`
+	OrgID            string `json:"orgId"`
+	SubscriptionType string `json:"subscriptionType"`
+	PlanTier         string `json:"planTier"`
+	StoredOrgUUID    string `json:"storedLoginOrganizationUuid"`
+}
+
+// key fingerprints the current Claude sign-in and plan without storing any
+// credential, so re-logging in or changing plans immediately clears any
+// stored 429 cooldown.
+func (a claudeAuthStatus) key() string {
+	parts := []string{a.AuthMethod, a.OrgID, a.StoredOrgUUID, a.SubscriptionType, a.PlanTier, a.LoginExpiresAt}
+	joined := strings.Join(parts, "|")
+	if strings.Trim(joined, "|") == "" {
+		return ""
+	}
+	return joined
+}
+
+// claudeUsage is the part of get_usage's answer read here, plus non-wire
+// metadata from initialize, `claude auth status`, and error diagnosis.
 type claudeUsage struct {
 	// SubscriptionType is "pro", "max", "team" or "enterprise"; null for an
 	// API key.
@@ -79,6 +118,14 @@ type claudeUsage struct {
 	// key, Bedrock or Vertex.
 	RateLimitsAvailable bool              `json:"rate_limits_available"`
 	RateLimits          *claudeRateLimits `json:"rate_limits"`
+
+	// Metadata gathered alongside get_usage (not part of get_usage JSON).
+	PlanTier             string        `json:"-"`
+	InitSubscriptionType string        `json:"-"`
+	AuthMethod           string        `json:"-"`
+	LoggedIn             bool          `json:"-"`
+	HTTPStatus           int           `json:"-"`
+	RetryAfter           time.Duration `json:"-"`
 }
 
 type claudeRateLimits struct {
@@ -111,14 +158,67 @@ func (r *Reader) readClaude(ctx context.Context) *result {
 	if _, ok := installed("claude"); !ok {
 		return nil
 	}
+	now := r.now()
+	var auth claudeAuthStatus
+	if r.claudeAuth != nil {
+		if status, err := r.claudeAuth(ctx); err == nil {
+			auth = status
+		}
+	}
+	authKey := auth.key()
+	if wait, active := r.claudeCooldown(now, authKey); active {
+		usage := claudeUsage{
+			RateLimitsAvailable: true,
+			PlanTier:            auth.PlanTier,
+			AuthMethod:          auth.AuthMethod,
+			LoggedIn:            auth.LoggedIn,
+			HTTPStatus:          429,
+			RetryAfter:          wait,
+		}
+		if auth.SubscriptionType != "" {
+			sub := auth.SubscriptionType
+			usage.SubscriptionType = &sub
+		}
+		return &result{failed: true, AgentLimits: claudeLimits(usage, now)}
+	}
 	usage, err := r.claude(ctx)
 	if err != nil {
 		return &result{failed: true, AgentLimits: protocol.AgentLimits{
-			Kind: protocol.KindClaude, CheckedAt: millis(r.now()),
-			Problem: "Claude Code didn't say what is left of its plan just now.",
+			Kind:      protocol.KindClaude,
+			Plan:      claudePlanName(auth.PlanTier, auth.SubscriptionType, "", auth.LoggedIn, auth.AuthMethod),
+			CheckedAt: millis(now),
+			Problem:   "Claude Code didn't say what is left of its plan just now.",
 		}}
 	}
-	return &result{AgentLimits: claudeLimits(usage, r.now())}
+	if usage.PlanTier == "" {
+		usage.PlanTier = auth.PlanTier
+	}
+	if usage.AuthMethod == "" {
+		usage.AuthMethod = auth.AuthMethod
+	}
+	if !usage.LoggedIn {
+		usage.LoggedIn = auth.LoggedIn
+	}
+	if usage.SubscriptionType == nil && auth.SubscriptionType != "" {
+		sub := auth.SubscriptionType
+		usage.SubscriptionType = &sub
+	}
+	if usage.RateLimitsAvailable && usage.RateLimits == nil {
+		if usage.HTTPStatus == 429 {
+			retry := usage.RetryAfter
+			if retry <= 0 {
+				retry = claudeDefault429Cooldown
+			}
+			if retry > claudeMax429Cooldown {
+				retry = claudeMax429Cooldown
+			}
+			usage.RetryAfter = retry
+			r.setClaudeCooldown(now.Add(retry), authKey)
+		}
+		return &result{failed: true, AgentLimits: claudeLimits(usage, now)}
+	}
+	r.clearClaudeCooldown(authKey)
+	return &result{AgentLimits: claudeLimits(usage, now)}
 }
 
 // claudeLimits turns get_usage's answer into windows, the five hours first.
@@ -126,15 +226,32 @@ func (r *Reader) readClaude(ctx context.Context) *result {
 // week from newer ones; a week named both ways is shown once.
 func claudeLimits(usage claudeUsage, now time.Time) protocol.AgentLimits {
 	agent := protocol.AgentLimits{Kind: protocol.KindClaude, CheckedAt: millis(now)}
+	subType := ""
 	if usage.SubscriptionType != nil {
-		agent.Plan = planName(*usage.SubscriptionType)
+		subType = *usage.SubscriptionType
 	}
+	agent.Plan = claudePlanName(usage.PlanTier, subType, usage.InitSubscriptionType, usage.LoggedIn, usage.AuthMethod)
 	switch {
 	case !usage.RateLimitsAvailable:
-		agent.Problem = "Claude Code isn't signed in to a Claude plan, so there are no plan limits."
+		if agent.Plan == "Free" {
+			agent.Problem = "Claude's Free plan doesn't report usage limits here."
+		} else {
+			agent.Problem = "Claude Code isn't signed in to a Claude plan, so there are no plan limits."
+		}
 		return agent
 	case usage.RateLimits == nil:
-		agent.Problem = "Claude Code couldn't read its plan's limits just now."
+		switch {
+		case usage.HTTPStatus == 429:
+			if wait := formatRetryWait(usage.RetryAfter); wait != "" {
+				agent.Problem = "Anthropic temporarily rate-limited usage checks. Try again in " + wait + "."
+			} else {
+				agent.Problem = "Anthropic temporarily rate-limited usage checks. Try again in a moment."
+			}
+		case usage.HTTPStatus == 401 || usage.HTTPStatus == 403:
+			agent.Problem = "Claude Code couldn't authenticate for plan limits. Run `claude auth login`, then refresh."
+		default:
+			agent.Problem = "Claude Code couldn't read its plan's limits just now."
+		}
 		return agent
 	}
 	limits := usage.RateLimits
@@ -178,20 +295,171 @@ func claudeLimits(usage claudeUsage, now time.Time) protocol.AgentLimits {
 	return agent
 }
 
-var notWordy = regexp.MustCompile(`[^a-z0-9]+`)
+var (
+	notWordy             = regexp.MustCompile(`[^a-z0-9]+`)
+	multiplierWord       = regexp.MustCompile(`^\d+x$`)
+	claude429RetryRegexp = regexp.MustCompile(`429 remembered for this bearer; not asking again for (\d+)s`)
+	claudeStatusRegexp   = regexp.MustCompile(`Failed to load usage data: Request failed with status code (\d+)`)
+)
 
 // weekOf is the id of a model's own week: "seven_day_opus".
 func weekOf(model string) string {
 	return "seven_day_" + strings.Trim(notWordy.ReplaceAllString(strings.ToLower(model), "_"), "_")
 }
 
-// planName writes a plan as its maker does: "max" is "Max".
+// planName writes a plan as its maker does: "max" is "Max", "max_5x" is
+// "Max 5x", "pro_lite" is "Pro Lite".
 func planName(plan string) string {
-	plan = strings.TrimSpace(strings.ReplaceAll(plan, "_", " "))
+	plan = strings.TrimSpace(strings.NewReplacer("_", " ", "-", " ").Replace(plan))
 	if plan == "" {
 		return ""
 	}
-	return strings.ToUpper(plan[:1]) + plan[1:]
+	words := strings.Fields(plan)
+	for i, w := range words {
+		lower := strings.ToLower(w)
+		switch {
+		case multiplierWord.MatchString(lower):
+			words[i] = lower
+		case lower == "ai" || lower == "api":
+			words[i] = strings.ToUpper(lower)
+		default:
+			words[i] = strings.ToUpper(lower[:1]) + lower[1:]
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// claudePlanName turns Claude Code's plan tier and subscription type into a
+// specific plan label: "max_5x" -> "Max 5x", "max_20x" -> "Max 20x",
+// "pro" -> "Pro", "free" -> "Free".
+func claudePlanName(planTier, subscriptionType, initSubType string, loggedIn bool, authMethod string) string {
+	if tier := normalizeClaudeTier(planTier); tier != "" {
+		return tier
+	}
+	if sub := normalizeClaudeTier(subscriptionType); sub != "" {
+		return sub
+	}
+	if init := normalizeClaudeTier(initSubType); init != "" {
+		return init
+	}
+	if loggedIn && strings.EqualFold(strings.TrimSpace(authMethod), "claude.ai") {
+		return "Free"
+	}
+	return ""
+}
+
+func normalizeClaudeTier(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(strings.NewReplacer("-", "_", " ", "_").Replace(s))
+	switch lower {
+	case "default_claude_ai", "claude_ai", "claude_free", "free":
+		return "Free"
+	case "default_claude_pro", "claude_pro", "pro":
+		return "Pro"
+	case "default_claude_max", "claude_max", "max":
+		return "Max"
+	case "default_claude_max_5x", "claude_max_5x", "max_5x":
+		return "Max 5x"
+	case "default_claude_max_20x", "claude_max_20x", "max_20x":
+		return "Max 20x"
+	case "default_claude_team", "claude_team", "team":
+		return "Team"
+	case "default_claude_enterprise", "claude_enterprise", "enterprise":
+		return "Enterprise"
+	}
+	for _, prefix := range []string{"default_claude_", "claude_", "default_"} {
+		if strings.HasPrefix(lower, prefix) {
+			lower = strings.TrimPrefix(lower, prefix)
+			break
+		}
+	}
+	return planName(lower)
+}
+
+// formatRetryWait formats a cooldown as "1h 12m" or "32m", or "" under a minute.
+func formatRetryWait(d time.Duration) string {
+	if d < time.Minute {
+		return ""
+	}
+	minutes := int((d + 30*time.Second) / time.Minute)
+	hours := minutes / 60
+	rest := minutes % 60
+	if hours > 0 {
+		if rest == 0 {
+			return fmt.Sprintf("%dh", hours)
+		}
+		return fmt.Sprintf("%dh %dm", hours, rest)
+	}
+	return fmt.Sprintf("%dm", minutes)
+}
+
+// parseClaudeUsageFailure scans Claude Code's temporary debug log when
+// get_usage returned null rate_limits, extracting the HTTP status and any
+// remembered 429 retry window.
+func parseClaudeUsageFailure(data []byte) (status int, retryAfter time.Duration) {
+	if matches := claude429RetryRegexp.FindAllSubmatch(data, -1); len(matches) > 0 {
+		if secs, err := strconv.Atoi(string(matches[len(matches)-1][1])); err == nil && secs > 0 {
+			return 429, time.Duration(secs) * time.Second
+		}
+		return 429, 0
+	}
+	if matches := claudeStatusRegexp.FindAllSubmatch(data, -1); len(matches) > 0 {
+		if code, err := strconv.Atoi(string(matches[len(matches)-1][1])); err == nil && code > 0 {
+			return code, 0
+		}
+	}
+	return 0, 0
+}
+
+// askClaudeAuth asks `claude auth status --json` for the exact plan tier.
+func (r *Reader) askClaudeAuth(ctx context.Context) (claudeAuthStatus, error) {
+	binary, ok := installed("claude")
+	if !ok {
+		return claudeAuthStatus{}, errors.New("limits: Claude Code is not installed")
+	}
+	return askClaudeAuth(ctx, binary, r.home, claudeEnv(os.Environ()))
+}
+
+func askClaudeAuth(ctx context.Context, binary, dir string, env []string) (claudeAuthStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, claudeAuthTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "auth", "status", "--json")
+	cmd.Dir = dir
+	cmd.Env = env
+	inGroup(cmd)
+	cmd.Cancel = func() error {
+		killGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = time.Second
+	out := &cappedBuffer{limit: 64 << 10}
+	cmd.Stdout = out
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return claudeAuthStatus{}, ctx.Err()
+	}
+	if err != nil && out.Len() == 0 {
+		return claudeAuthStatus{}, err
+	}
+	return parseClaudeAuthStatus(out.Bytes())
+}
+
+// parseClaudeAuthStatus decodes the first JSON object in `claude auth status`
+// output, ignoring any trailing terminal control bytes that Claude Code may
+// emit after the JSON body.
+func parseClaudeAuthStatus(data []byte) (claudeAuthStatus, error) {
+	start := bytes.IndexByte(data, '{')
+	if start < 0 {
+		return claudeAuthStatus{}, errors.New("limits: no JSON object in claude auth status")
+	}
+	var status claudeAuthStatus
+	if err := json.NewDecoder(bytes.NewReader(data[start:])).Decode(&status); err != nil {
+		return claudeAuthStatus{}, err
+	}
+	return status, nil
 }
 
 // claudeMessage is one line from Claude Code: of them, only the answers to
@@ -220,7 +488,15 @@ func (r *Reader) askClaude(ctx context.Context) (claudeUsage, error) {
 func askClaude(ctx context.Context, binary, dir string, env []string) (claudeUsage, error) {
 	ctx, cancel := context.WithTimeout(ctx, claudeTimeout)
 	defer cancel()
-	cmd := exec.Command(binary, claudeArgs...)
+	args := append([]string(nil), claudeArgs...)
+	var debugPath string
+	if f, err := os.CreateTemp("", "agentman-claude-limits-*.log"); err == nil {
+		debugPath = f.Name()
+		_ = f.Close()
+		defer os.Remove(debugPath)
+		args = append(args, "--debug-file", debugPath)
+	}
+	cmd := exec.Command(binary, args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	inGroup(cmd)
@@ -301,9 +577,16 @@ func askClaude(ctx context.Context, binary, dir string, env []string) (claudeUsa
 			}
 		}
 	}
-	if _, err := ask("agentman-init", map[string]any{"subtype": "initialize"}); err != nil {
+	initRaw, err := ask("agentman-init", map[string]any{"subtype": "initialize"})
+	if err != nil {
 		return claudeUsage{}, err
 	}
+	var initInfo struct {
+		Account struct {
+			SubscriptionType string `json:"subscriptionType"`
+		} `json:"account"`
+	}
+	_ = json.Unmarshal(initRaw, &initInfo)
 	answer, err := ask("agentman-usage", map[string]any{"subtype": "get_usage", "skip_behaviors": true})
 	if err != nil {
 		return claudeUsage{}, err
@@ -311,6 +594,14 @@ func askClaude(ctx context.Context, binary, dir string, env []string) (claudeUsa
 	var usage claudeUsage
 	if err := json.Unmarshal(answer, &usage); err != nil {
 		return claudeUsage{}, err
+	}
+	usage.InitSubscriptionType = initInfo.Account.SubscriptionType
+	if usage.RateLimitsAvailable && usage.RateLimits == nil && debugPath != "" {
+		if f, err := os.Open(debugPath); err == nil {
+			data, _ := io.ReadAll(io.LimitReader(f, claudeDebugLimit))
+			_ = f.Close()
+			usage.HTTPStatus, usage.RetryAfter = parseClaudeUsageFailure(data)
+		}
 	}
 	return usage, nil
 }

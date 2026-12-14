@@ -83,16 +83,19 @@ private struct LimitsSection: View {
                 Text(problem)
                     .font(TextStyle.caption)
                     .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             // One card for the agent, a row a window.
-            VStack(spacing: 0) {
-                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
-                    if index > 0 { Rectangle().fill(AskInk.hairline).frame(height: 1) }
-                    LimitCard(window: window, color: Palette.agent(agent.kind), now: now)
+            if !windows.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                        if index > 0 { Rectangle().fill(AskInk.hairline).frame(height: 1) }
+                        LimitCard(window: window, color: Palette.agent(agent.kind), now: now)
+                    }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .edged(10, fill: .clear, depth: 3)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .edged(10, fill: .clear, depth: 3)
         }
     }
 }

@@ -18,6 +18,8 @@ type CodexRateLimits struct {
 	// the week on a paid plan; nil when the plan has no such window.
 	Primary   *CodexRateWindow `json:"primary"`
 	Secondary *CodexRateWindow `json:"secondary"`
+	// APIKey is true when Codex reports API key auth instead of a ChatGPT plan.
+	APIKey bool `json:"-"`
 }
 
 // CodexRateWindow is one window of a plan.
@@ -64,11 +66,30 @@ func (s *CodexSource) RateLimits(ctx context.Context) (CodexRateLimits, error) {
 		}
 		return CodexRateLimits{}, err
 	}
+	var out CodexRateLimits
 	if limits, ok := reply.ByLimitID["codex"]; ok {
 		if limits.LimitID == "" {
 			limits.LimitID = "codex"
 		}
-		return limits, nil
+		out = limits
+	} else {
+		out = reply.RateLimits
 	}
-	return reply.RateLimits, nil
+	if out.PlanType == "" || (out.Primary == nil && out.Secondary == nil) {
+		var acct struct {
+			Account *struct {
+				Type     string `json:"type"`
+				PlanType string `json:"planType"`
+			} `json:"account"`
+		}
+		if err := server.call(ctx, "account/read", map[string]any{"refreshToken": false}, &acct); err == nil && acct.Account != nil {
+			if out.PlanType == "" {
+				out.PlanType = acct.Account.PlanType
+			}
+			if acct.Account.Type == "apiKey" {
+				out.APIKey = true
+			}
+		}
+	}
+	return out, nil
 }

@@ -206,6 +206,7 @@ func tokenCount(at time.Time, rateLimits string) string {
 // Without Codex's daemon, the newest reply's numbers in the rollouts: Codex's
 // own bucket, not another product's, the newest across files.
 func TestCodexLimitsFromItsRollouts(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	home := t.TempDir()
 	now := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
 	reply := now.Add(-20 * time.Minute)
@@ -259,6 +260,7 @@ func TestCodexRolloutsCountdown(t *testing.T) {
 // Codex's daemon is asked first; rollouts older than a week aren't read; with
 // Codex never used there is nothing to show.
 func TestCodexDaemonFirst(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	home := t.TempDir()
 	now := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
 	writeRollout(t, home, "rollout-stale.jsonl", now.AddDate(0, 0, -9), tokenCount(now.AddDate(0, 0, -9),
@@ -450,5 +452,180 @@ func TestReaderLeavesOutWhatIsNotInstalled(t *testing.T) {
 	r.claude = stub.ask
 	if answer := r.Read(context.Background(), false); len(answer.Agents) != 0 || stub.asks.Load() != 0 {
 		t.Errorf("answer = %+v after %d asks", answer, stub.asks.Load())
+	}
+}
+
+func TestClaudePlanNames(t *testing.T) {
+	cases := []struct {
+		tier, sub, init string
+		loggedIn        bool
+		method          string
+		want            string
+	}{
+		{tier: "max_5x", sub: "max", init: "Claude Max", want: "Max 5x"},
+		{tier: "default_claude_max_20x", sub: "max", want: "Max 20x"},
+		{tier: "default_claude_pro", sub: "pro", want: "Pro"},
+		{tier: "", sub: "team", want: "Team"},
+		{tier: "", sub: "", init: "Claude Enterprise", want: "Enterprise"},
+		{tier: "free", sub: "", want: "Free"},
+		{tier: "", sub: "", loggedIn: true, method: "claude.ai", want: "Free"},
+		{tier: "", sub: "", loggedIn: false, method: "api_key", want: ""},
+	}
+	for _, tc := range cases {
+		if got := claudePlanName(tc.tier, tc.sub, tc.init, tc.loggedIn, tc.method); got != tc.want {
+			t.Errorf("claudePlanName(%q,%q,%q,%v,%q) = %q, want %q",
+				tc.tier, tc.sub, tc.init, tc.loggedIn, tc.method, got, tc.want)
+		}
+	}
+}
+
+func TestParseClaudeAuthStatusIgnoresTrailingBytes(t *testing.T) {
+	raw := []byte("{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\",\n  \"subscriptionType\": \"max\",\n  \"planTier\": \"max_5x\",\n  \"orgId\": \"org-1\"\n}\nB ")
+	status, err := parseClaudeAuthStatus(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.LoggedIn || status.AuthMethod != "claude.ai" || status.SubscriptionType != "max" || status.PlanTier != "max_5x" {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestAskClaudeParsesDebugLog429(t *testing.T) {
+	script := `dbg=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--debug-file" ]; then dbg="$arg"; fi
+  prev="$arg"
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"agentman-init","response":{"account":{"subscriptionType":"Claude Max"}}}}' ;;
+    *'"subtype":"get_usage"'*)
+      if [ -n "$dbg" ]; then
+        printf '2026-12-14T11:27:21.311Z [DEBUG] fetchUtilization: 429 remembered for this bearer; not asking again for 1800s\n2026-12-14T11:27:21.311Z [ERROR] Failed to load usage data: Request failed with status code 429\n' > "$dbg"
+      fi
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"agentman-usage","response":{"subscription_type":"max","rate_limits_available":true,"rate_limits":null}}}' ;;
+  esac
+done
+`
+	binary, _ := fakeClaude(t, script)
+	usage, err := askClaude(context.Background(), binary, t.TempDir(), claudeEnv(os.Environ()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.HTTPStatus != 429 || usage.RetryAfter != 1800*time.Second || usage.InitSubscriptionType != "Claude Max" {
+		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestClaude429CooldownAndRememberedWindows(t *testing.T) {
+	withClaudeOnPath(t)
+	stub := &stubClaude{answer: decodeUsage(t, sampleUsage)}
+	auth := claudeAuthStatus{LoggedIn: true, AuthMethod: "claude.ai", SubscriptionType: "max", PlanTier: "max_5x", OrgID: "org-1"}
+	now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	r := NewReader(t.TempDir())
+	r.claude = stub.ask
+	r.claudeAuth = func(context.Context) (claudeAuthStatus, error) { return auth, nil }
+	r.now = func() time.Time { return now }
+
+	first := r.Read(context.Background(), false).Agents[0]
+	if first.Plan != "Max 5x" || len(first.Windows) != 5 {
+		t.Fatalf("first = %+v", first)
+	}
+
+	// Transient 429 preserves last good windows and records Retry-After cooldown.
+	sub := "max"
+	stub.answer = claudeUsage{SubscriptionType: &sub, RateLimitsAvailable: true, RateLimits: nil, HTTPStatus: 429, RetryAfter: 30 * time.Minute}
+	now = now.Add(keep)
+	second := r.Read(context.Background(), true).Agents[0]
+	if len(second.Windows) != 5 || second.Plan != "Max 5x" || !strings.Contains(second.Problem, "30m") {
+		t.Fatalf("second = %+v", second)
+	}
+	if asks := stub.asks.Load(); asks != 2 {
+		t.Fatalf("asks = %d, want 2", asks)
+	}
+
+	// Within the 429 cooldown, Reader skips spawning Claude for get_usage and ticks down the wait.
+	now = now.Add(5 * time.Minute)
+	third := r.Read(context.Background(), true).Agents[0]
+	if asks := stub.asks.Load(); asks != 2 {
+		t.Errorf("asked %d times during 429 cooldown, want 2", asks)
+	}
+	if len(third.Windows) != 5 || !strings.Contains(third.Problem, "25m") {
+		t.Errorf("third = %+v", third)
+	}
+
+	// Switching plans clears the cooldown immediately and drops stale windows from the previous plan.
+	auth.PlanTier = "max_20x"
+	now = now.Add(time.Minute)
+	fourth := r.Read(context.Background(), true).Agents[0]
+	if asks := stub.asks.Load(); asks != 3 {
+		t.Errorf("asks = %d after plan change, want 3", asks)
+	}
+	if fourth.Plan != "Max 20x" || len(fourth.Windows) != 0 {
+		t.Errorf("fourth = %+v", fourth)
+	}
+}
+
+func TestCodexPlanNamesAndAppServer(t *testing.T) {
+	for raw, want := range map[string]string{
+		"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro",
+		"pro_lite": "Pro Lite", "prolite": "Pro Lite", "team": "Team",
+		"business": "Business", "enterprise": "Enterprise", "edu": "Edu",
+		"chatgpt_plus": "Plus", "unknown": "",
+	} {
+		if got := codexPlanName(raw); got != want {
+			t.Errorf("codexPlanName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"codexHome":"/tmp"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"limitId":"codex","planType":"free","primary":{"usedPercent":33,"windowDurationMins":43200,"resetsAt":1799424276},"secondary":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"free","primary":{"usedPercent":33,"windowDurationMins":43200,"resetsAt":1799424276},"secondary":null}}}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := askCodexAppServer(context.Background(), binary, dir, os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Plan != "free" || snap.Primary == nil || snap.Primary.Used != 33 || snap.Primary.Minutes != 43200 {
+		t.Fatalf("snap = %+v", snap)
+	}
+
+	// API key fallback via account/read when rateLimits has no windows.
+	apiBinary := filepath.Join(dir, "codex-api")
+	apiScript := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{}}}' ;;
+    *'"method":"account/read"'*)
+      echo '{"jsonrpc":"2.0","id":3,"result":{"account":{"type":"apiKey","planType":""}}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(apiBinary, []byte(apiScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	apiSnap, err := askCodexAppServer(context.Background(), apiBinary, dir, os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := codexLimits(apiSnap, false, time.Now())
+	if !apiSnap.APIKey || len(agent.Windows) != 0 || !strings.Contains(agent.Problem, "API key") {
+		t.Fatalf("api agent = %+v", agent)
 	}
 }

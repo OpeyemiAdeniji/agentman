@@ -3,11 +3,12 @@
 // and Antigravity's quotas for each group of its models.
 //
 // Each agent is asked in its own way, and none of them hands Agentman a
-// credential. Claude Code is started with no prompt and asked for its /usage
-// numbers, which it reads from Anthropic with its own sign-in. Codex's shared
-// daemon is asked the same; while it isn't running, Codex's rollouts say what
-// was left as of its last reply. agy answers its own /usage in print mode,
-// without a turn. No token is read, copied or sent on.
+// credential. Claude Code is asked for its /usage numbers and auth status,
+// which it reads from Anthropic with its own sign-in. Codex's shared daemon
+// (or a short-lived codex app-server) is asked the same; while neither can
+// answer, Codex's rollouts say what was left as of its last reply. agy
+// answers its own /usage in print mode and reports its tier over an isolated
+// ACP handshake, without a turn. No token is read, copied or sent on.
 //
 // Agents are asked only when asked for their limits, never in the
 // background. Answers are kept for a couple of minutes, so a page opened
@@ -38,14 +39,20 @@ const (
 // Reader answers ReqLimits.
 type Reader struct {
 	home string
-	// codexDaemon asks Codex's shared daemon; nil, or an error, reads the
-	// rollouts instead.
+	// codexDaemon asks Codex's shared daemon; nil, or an error, tries a
+	// short-lived codex app-server and then the rollouts instead.
 	codexDaemon func(context.Context) (CodexSnapshot, error)
+	// codexCLI asks a short-lived codex app-server; replaced in tests.
+	codexCLI func(context.Context) (CodexSnapshot, error)
 	// claude asks Claude Code for its numbers; replaced in tests.
 	claude func(context.Context) (claudeUsage, error)
+	// claudeAuth asks Claude Code for its subscription tier; replaced in tests.
+	claudeAuth func(context.Context) (claudeAuthStatus, error)
 	// antigravity asks agy for its quotas; replaced in tests.
 	antigravity func(context.Context) (agyUsage, error)
-	now         func() time.Time
+	// antigravityTier asks agy for its plan tier; replaced in tests.
+	antigravityTier func(context.Context) (agyTier, error)
+	now             func() time.Time
 
 	mu sync.Mutex
 	// answer is the last read, made at read.
@@ -56,6 +63,11 @@ type Reader struct {
 	// good is each agent's last answer that had numbers, shown with a
 	// problem when a later read fails rather than nothing at all.
 	good map[protocol.Kind]protocol.AgentLimits
+	// claudeRetryAfter honors Anthropic's 429 Retry-After so spawning fresh
+	// claude processes does not keep hammering /api/oauth/usage while
+	// throttled. Cleared early if claudeAuthKey changes (re-login / plan change).
+	claudeRetryAfter time.Time
+	claudeAuthKey    string
 }
 
 // Option configures a Reader.
@@ -71,7 +83,10 @@ func WithCodexDaemon(ask func(context.Context) (CodexSnapshot, error)) Option {
 func NewReader(home string, options ...Option) *Reader {
 	r := &Reader{home: home, now: time.Now, good: map[protocol.Kind]protocol.AgentLimits{}}
 	r.claude = r.askClaude
+	r.claudeAuth = r.askClaudeAuth
+	r.codexCLI = r.askCodex
 	r.antigravity = r.askAntigravity
+	r.antigravityTier = r.askAntigravityTier
 	for _, option := range options {
 		option(r)
 	}
@@ -173,8 +188,51 @@ func (r *Reader) remembered(agent result) protocol.AgentLimits {
 	if !ok {
 		return agent.AgentLimits
 	}
+	// If the user changed plans (e.g. Pro -> Max 5x), don't show the old plan's
+	// cached windows under the new plan badge.
+	if agent.Plan != "" && last.Plan != "" && agent.Plan != last.Plan {
+		delete(r.good, agent.Kind)
+		return agent.AgentLimits
+	}
 	last.Problem = agent.Problem
+	if agent.Plan != "" {
+		last.Plan = agent.Plan
+	}
 	return last
+}
+
+// claudeCooldown reports whether Anthropic recently rate-limited Claude's
+// usage endpoint for the same login/plan. Changing sign-in or plan clears it.
+func (r *Reader) claudeCooldown(now time.Time, authKey string) (time.Duration, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if authKey != "" && r.claudeAuthKey != "" && authKey != r.claudeAuthKey {
+		r.claudeRetryAfter = time.Time{}
+		r.claudeAuthKey = authKey
+		return 0, false
+	}
+	if now.Before(r.claudeRetryAfter) {
+		return r.claudeRetryAfter.Sub(now), true
+	}
+	return 0, false
+}
+
+func (r *Reader) setClaudeCooldown(until time.Time, authKey string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.claudeRetryAfter = until
+	if authKey != "" {
+		r.claudeAuthKey = authKey
+	}
+}
+
+func (r *Reader) clearClaudeCooldown(authKey string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.claudeRetryAfter = time.Time{}
+	if authKey != "" {
+		r.claudeAuthKey = authKey
+	}
 }
 
 // installed reports whether a command is on the PATH.

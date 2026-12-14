@@ -56,6 +56,6 @@ func (d *Daemon) codexLimits(ctx context.Context) (limits.CodexSnapshot, error) 
 		return out
 	}
 	return limits.CodexSnapshot{
-		Plan: read.PlanType, Primary: window(read.Primary), Secondary: window(read.Secondary), At: time.Now(),
+		Plan: read.PlanType, Primary: window(read.Primary), Secondary: window(read.Secondary), APIKey: read.APIKey, At: time.Now(),
 	}, nil
 }

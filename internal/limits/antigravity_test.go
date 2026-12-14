@@ -226,16 +226,19 @@ func TestReaderAsksAntigravity(t *testing.T) {
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 	r := NewReader(t.TempDir())
 	r.antigravity = stub.ask
+	r.antigravityTier = func(context.Context) (agyTier, error) {
+		return agyTier{Name: "Google AI Ultra", ID: "g1-ultra-lite-tier"}, nil
+	}
 	r.now = func() time.Time { return now }
 
 	good := r.Read(context.Background(), false)
-	if len(good.Agents) != 1 || good.Agents[0].Kind != protocol.KindAntigravity || len(good.Agents[0].Windows) != 5 || stub.asks != 1 {
+	if len(good.Agents) != 1 || good.Agents[0].Kind != protocol.KindAntigravity || good.Agents[0].Plan != "Ultra" || len(good.Agents[0].Windows) != 5 || stub.asks != 1 {
 		t.Fatalf("good = %+v after %d asks", good, stub.asks)
 	}
 	stub.err = errors.New("offline")
 	now = now.Add(keep)
 	failed := r.Read(context.Background(), false).Agents[0]
-	if len(failed.Windows) != 5 || failed.CheckedAt != good.Agents[0].CheckedAt || !strings.Contains(failed.Problem, "didn't say") {
+	if len(failed.Windows) != 5 || failed.Plan != "Ultra" || failed.CheckedAt != good.Agents[0].CheckedAt || !strings.Contains(failed.Problem, "didn't say") {
 		t.Errorf("failed = %+v", failed)
 	}
 	stub.err = errAgyFailed
@@ -247,5 +250,68 @@ func TestReaderAsksAntigravity(t *testing.T) {
 	now = now.Add(keep)
 	if old := r.Read(context.Background(), false).Agents[0]; !strings.Contains(old.Problem, "agy update") || len(old.Windows) != 0 {
 		t.Errorf("old = %+v", old)
+	}
+}
+
+func TestAntigravityPlanName(t *testing.T) {
+	cases := []struct {
+		tier agyTier
+		want string
+	}{
+		{agyTier{Name: "Google AI Ultra", ID: "g1-ultra-lite-tier"}, "Ultra"},
+		{agyTier{Name: "Google AI Pro", ID: "g1-pro-tier"}, "Pro"},
+		{agyTier{Name: "Google AI Plus", ID: "g1-plus-tier"}, "Plus"},
+		{agyTier{Name: "Google AI Free", ID: "free-tier"}, "Free"},
+		{agyTier{Name: "Individual"}, "Free"},
+		{agyTier{Name: "Gemini Code Assist Enterprise"}, "Enterprise"},
+		{agyTier{ID: "g1-ultra-tier"}, "Ultra"},
+		{agyTier{ID: "g1-pro-tier"}, "Pro"},
+		{agyTier{ID: "free-tier"}, "Free"},
+		{agyTier{}, ""},
+	}
+	for _, tc := range cases {
+		if got := antigravityPlanName(tc.tier); got != tc.want {
+			t.Errorf("antigravityPlanName(%+v) = %q, want %q", tc.tier, got, tc.want)
+		}
+	}
+}
+
+func TestAskAntigravityTierViaIsolatedACP(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "agy")
+	noted := filepath.Join(dir, "noted")
+	script := `#!/bin/sh
+echo "$@" > '` + noted + `'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"tier":true}}}}}' ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","_meta":{"antigravity":{"tier":{"name":"Google AI Ultra","id":"g1-ultra-lite-tier"}}}}}' ;;
+    *'"method":"session/close"'*)
+      echo '{"jsonrpc":"2.0","id":3,"result":{}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tier, err := askAntigravityTier(context.Background(), binary, os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tier.Name != "Google AI Ultra" || tier.ID != "g1-ultra-lite-tier" {
+		t.Fatalf("tier = %+v", tier)
+	}
+	argsData, err := os.ReadFile(noted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Fields(string(argsData))
+	if len(args) < 4 || args[0] != "acp" || args[1] != "--gemini-dir" || !strings.Contains(args[2], "agentman-agy-tier-gdir-") {
+		t.Fatalf("args = %q", args)
+	}
+	if _, err := os.Stat(args[2]); !os.IsNotExist(err) {
+		t.Errorf("left temp --gemini-dir %s behind: %v", args[2], err)
 	}
 }
